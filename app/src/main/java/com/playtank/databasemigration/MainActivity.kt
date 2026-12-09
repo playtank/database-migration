@@ -175,9 +175,19 @@ private fun SyncControls(state: MigrationUiState, vm: MigrationViewModel) {
             Spacer(Modifier.size(8.dp))
             Text("Fail next sync", style = MaterialTheme.typography.bodySmall)
         }
-        OutlinedButton(onClick = vm::applyStaleRemote, modifier = Modifier.fillMaxWidth()) {
-            Text("Stale remote refresh")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = vm::applyStaleRemote, modifier = Modifier.weight(1f)) {
+                Text("Stale remote refresh")
+            }
+            OutlinedButton(onClick = vm::applyFreshRemote, modifier = Modifier.weight(1f)) {
+                Text("Fresh remote refresh")
+            }
         }
+        Text(
+            "Policy: unsynced local edits win; remote refreshes from a fetch that started before " +
+                "the last local sync are rejected. (Not last-write-wins.)",
+            style = MaterialTheme.typography.labelSmall
+        )
         if (state.status.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             Text(state.status, style = MaterialTheme.typography.bodySmall)

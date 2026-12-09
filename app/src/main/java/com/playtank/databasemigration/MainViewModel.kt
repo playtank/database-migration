@@ -33,7 +33,10 @@ data class MigrationUiState(
     val result: DemoResult = DemoResult.Idle,
     val isLoading: Boolean = false,
     val failNextSync: Boolean = false,
-    val status: String     = ""
+    val status: String     = "",
+    // Start time of the initial pull (set when the migration/open finishes). Used as the
+    // fetchedAt of the "stale" remote refresh, which therefore predates any later local sync.
+    val fetchStartedAt: Long = 0L
 )
 
 private const val DB_NAME = "app_database"
@@ -74,6 +77,7 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
     fun triggerMigration() {
         _uiState.update { it.copy(isLoading = true) }
         viewModelScope.launch(Dispatchers.IO) {
+            val fetchStartedAt = System.currentTimeMillis()
             val outcome = runCatching {
                 val dao = openDb().userDao()
                 dao.getAll()
@@ -81,6 +85,7 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
             _uiState.update { state ->
                 state.copy(
                     isLoading = false,
+                    fetchStartedAt = fetchStartedAt,
                     result = outcome.fold(
                         onSuccess = { DemoResult.Success(it) },
                         onFailure = { DemoResult.Crash(it) }
@@ -98,31 +103,69 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // Push PENDING/FAILED rows. Rows only become SYNCED if unchanged since they were claimed.
+    //
+    // Cancellation: CancellationException is rethrown. Rows already marked SYNCED stay SYNCED
+    // (nothing is rolled back); rows not finished stay IN_FLIGHT and become PENDING again via
+    // resetInFlight() the next time the database is opened.
+    //
+    // Assumption: the server deduplicates on (id, editVersion), so re-pushing a row whose
+    // push succeeded but whose markSynced never ran is a harmless no-op.
     fun syncPending() = withDao { dao ->
         val fail = _uiState.value.failNextSync
         _uiState.update { it.copy(failNextSync = false) } // the toggle applies to one sync only
         var synced = 0
         var failed = 0
         for (user in dao.claimAndGetInFlight()) {
-            try {
+            val pushed = try {
                 fakeRemotePush(user, fail)
-                if (dao.markSynced(user.id, user.editVersion, System.currentTimeMillis()) > 0) synced++
+                true
             } catch (e: CancellationException) {
-                throw e // row stays IN_FLIGHT; resetInFlight() recovers it on next open
+                throw e
             } catch (e: Exception) {
+                false
+            }
+            // Local bookkeeping runs outside the push try/catch: a database error here must not
+            // mark an already-pushed row FAILED. The row stays IN_FLIGHT and is recovered later.
+            if (pushed) {
+                if (dao.markSynced(user.id, user.editVersion, System.currentTimeMillis()) > 0) synced++
+            } else {
                 if (dao.markFailed(user.id, user.editVersion) > 0) failed++
             }
         }
         "Sync finished: $synced synced, $failed failed."
     }
 
-    // Simulates a stale background refresh arriving from the server.
-    fun applyStaleRemote() = withDao { dao ->
-        val now = System.currentTimeMillis()
-        dao.refreshMetadata(DEMO_USER_ID, now)
-        val overwritten = dao.applyRemote(DEMO_USER_ID, "Stale Remote Name", "stale@remote.example", now)
-        if (overwritten > 0) "Remote refresh applied (row was SYNCED)."
-        else "Remote refresh skipped name/email: unsynced local edit protected."
+    // Remote refresh whose fetch started at the initial pull, i.e. before any later local sync.
+    fun applyStaleRemote() = deliverRemote(
+        fetchedAt = _uiState.value.fetchStartedAt,
+        name = "Stale Remote Name",
+        email = "stale@remote.example"
+    )
+
+    // Remote refresh whose fetch started just now.
+    fun applyFreshRemote() = deliverRemote(
+        fetchedAt = System.currentTimeMillis(),
+        name = "Fresh Remote Name",
+        email = "fresh@remote.example"
+    )
+
+    // Policy: dirty-local-wins with stale-fetch rejection (not last-write-wins).
+    // fetchedAt vs lastSyncedAt assumes one device clock; multi-device sync would use a
+    // server-assigned monotonic remoteVersion.
+    private fun deliverRemote(fetchedAt: Long, name: String, email: String) = withDao { dao ->
+        val applied = dao.applyRemote(DEMO_USER_ID, name, email, fetchedAt)
+        dao.refreshMetadata(DEMO_USER_ID, fetchedAt) // metadata refresh is always allowed
+        if (applied > 0) {
+            "Remote refresh applied: row was SYNCED and the fetch started after the last sync."
+        } else {
+            when (val row = dao.getById(DEMO_USER_ID)) {
+                null -> "Remote refresh ignored: no local row."
+                else -> if (row.syncState != "SYNCED")
+                    "Remote refresh rejected: unsynced local edit (${row.syncState}) is protected."
+                else
+                    "Remote refresh rejected: stale fetch, it started before the last sync (lastSyncedAt)."
+            }
+        }
     }
 
     // Clears the result so the demo can be run again
@@ -158,8 +201,20 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
     private fun withDao(action: suspend (UserDaoV2) -> String) {
         val dao = db?.userDao() ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val message = runCatching { action(dao) }.getOrElse { "Error: ${it.message}" }
-            val users = runCatching { dao.getAll() }.getOrNull()
+            val message = try {
+                action(dao)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "Error: ${e.message}"
+            }
+            val users = try {
+                dao.getAll()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
             _uiState.update {
                 it.copy(
                     status = message,

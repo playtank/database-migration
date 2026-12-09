@@ -34,15 +34,23 @@ interface UserDaoV2 {
 
     // ── Background / remote writes ────────────────────────────────────────
 
-    // Only overwrites authoritative fields when there is no unsynced local edit.
+    // Policy: dirty-local-wins with stale-fetch rejection (this is NOT last-write-wins).
+    //  - PENDING / IN_FLIGHT / FAILED rows are never overwritten (unsynced local intent).
+    //  - A SYNCED row is overwritten only if the fetch STARTED at or after the last local
+    //    sync (lastSyncedAt <= fetchedAt), so a response that was already stale when a
+    //    newer local edit synced is rejected.
+    // fetchedAt is the time the fetch was started, not the time the response arrived.
+    // Assumption: fetchedAt and lastSyncedAt come from the same device clock. Multi-device
+    // production sync should compare a server-assigned monotonic `remoteVersion` instead.
     @Query(
-        "UPDATE users SET name = :name, email = :email, lastSyncedAt = :ts " +
-            "WHERE id = :id AND syncState = 'SYNCED'"
+        "UPDATE users SET name = :name, email = :email, lastSyncedAt = :fetchedAt " +
+            "WHERE id = :id AND syncState = 'SYNCED' AND lastSyncedAt <= :fetchedAt"
     )
-    suspend fun applyRemote(id: Int, name: String, email: String, ts: Long): Int
+    suspend fun applyRemote(id: Int, name: String, email: String, fetchedAt: Long): Int
 
-    // Non-authoritative metadata may always refresh.
-    @Query("UPDATE users SET lastSyncedAt = :ts WHERE id = :id")
+    // Non-authoritative metadata may always refresh, but never move backwards:
+    // a stale fetch must not lower lastSyncedAt and weaken the guard above.
+    @Query("UPDATE users SET lastSyncedAt = MAX(lastSyncedAt, :ts) WHERE id = :id")
     suspend fun refreshMetadata(id: Int, ts: Long): Int
 
     // ── Sync / retry ──────────────────────────────────────────────────────
@@ -60,6 +68,10 @@ interface UserDaoV2 {
         return getInFlight()
     }
 
+    // Assumption: the server deduplicates pushes on (id, editVersion). If the process dies
+    // after a push succeeds but before markSynced, the row is reset to PENDING and the same
+    // (id, editVersion) is pushed again; the server must treat that as a no-op.
+    //
     // Compare-and-set: no-op if the user edited the row (state back to PENDING / new editVersion).
     @Query(
         "UPDATE users SET syncState = 'SYNCED', lastSyncedAt = :ts " +
