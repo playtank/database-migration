@@ -27,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -77,7 +78,7 @@ fun MigrationDemoScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "v1 → v2",
+            text = "v1 → v3 (sync guard)",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.secondary
         )
@@ -145,7 +146,41 @@ fun MigrationDemoScreen(
         when (val result = state.result) {
             is DemoResult.Idle    -> Unit
             is DemoResult.Crash   -> CrashCard(result.error)
-            is DemoResult.Success -> SuccessCard(result.users)
+            is DemoResult.Success -> {
+                SuccessCard(result.users)
+                Spacer(Modifier.height(16.dp))
+                SyncControls(state, vm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncControls(state: MigrationUiState, vm: MigrationViewModel) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            value = state.emailInput,
+            onValueChange = vm::onEmailChange,
+            label = { Text("Email") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = vm::editUser, modifier = Modifier.weight(1f)) { Text("Edit") }
+            Button(onClick = vm::syncPending, modifier = Modifier.weight(1f)) { Text("Sync") }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(checked = state.failNextSync, onCheckedChange = vm::onFailNextSyncChange)
+            Spacer(Modifier.size(8.dp))
+            Text("Fail next sync", style = MaterialTheme.typography.bodySmall)
+        }
+        OutlinedButton(onClick = vm::applyStaleRemote, modifier = Modifier.fillMaxWidth()) {
+            Text("Stale remote refresh")
+        }
+        if (state.status.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(state.status, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -200,7 +235,7 @@ private fun SuccessCard(users: List<UserEntityV2>) {
             )
             Spacer(Modifier.height(16.dp))
             LazyColumn(
-                modifier = Modifier.height((users.size * 90).coerceAtMost(360).dp),
+                modifier = Modifier.height((users.size * 110).coerceAtMost(440).dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(users) { UserRow(it) }
@@ -235,6 +270,10 @@ private fun UserRow(user: UserEntityV2) {
                 style = MaterialTheme.typography.bodySmall,
                 color = if (user.email.isEmpty()) Color(0xFF795548)
                         else MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "sync: ${user.syncState}  editVersion: ${user.editVersion}  lastSyncedAt: ${user.lastSyncedAt}",
+                style = MaterialTheme.typography.labelSmall
             )
         }
     }
