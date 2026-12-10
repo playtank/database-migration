@@ -78,7 +78,7 @@ fun MigrationDemoScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "v1 → v3 (sync guard)",
+            text = "v1 → v3 · baseline sync (no guards yet)",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.secondary
         )
@@ -167,13 +167,13 @@ private fun SyncControls(state: MigrationUiState, vm: MigrationViewModel) {
         )
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = vm::editUser, modifier = Modifier.weight(1f)) { Text("Edit") }
+            Button(onClick = vm::editUser, modifier = Modifier.weight(1f)) { Text("Edit row 1") }
             Button(onClick = vm::syncPending, modifier = Modifier.weight(1f)) { Text("Sync") }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(checked = state.failNextSync, onCheckedChange = vm::onFailNextSyncChange)
+            Switch(checked = state.failMidBatch, onCheckedChange = vm::onFailMidBatchChange)
             Spacer(Modifier.size(8.dp))
-            Text("Fail next sync", style = MaterialTheme.typography.bodySmall)
+            Text("Fail next sync on the 2nd row", style = MaterialTheme.typography.bodySmall)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = vm::applyStaleRemote, modifier = Modifier.weight(1f)) {
@@ -184,8 +184,8 @@ private fun SyncControls(state: MigrationUiState, vm: MigrationViewModel) {
             }
         }
         Text(
-            "Policy: unsynced local edits win; remote refreshes from a fetch that started before " +
-                "the last local sync are rejected. (Not last-write-wins.)",
+            "Baseline: remote refresh overwrites the whole row, and sync marks rows SYNCED " +
+                "without checking for newer local edits.",
             style = MaterialTheme.typography.labelSmall
         )
         if (state.status.isNotEmpty()) {
