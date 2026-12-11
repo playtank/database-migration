@@ -143,22 +143,12 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
         email = "fresh@remote.example"
     )
 
-    // Replaces row 1 with the server's copy; fetchedAt isn't checked
+    // Updates row 1 only if it has no unsynced local edit; fetchedAt isn't checked yet
     private fun deliverRemote(fetchedAt: Long, name: String, email: String) = withDao { dao ->
-        val before = dao.getById(EDITED_USER_ID)
-        dao.upsertFromRemote(
-            UserEntityV2(
-                id = EDITED_USER_ID,
-                name = name,
-                email = email,
-                syncState = "SYNCED",
-                lastSyncedAt = fetchedAt
-            )
-        )
-        if (before?.syncState == "PENDING")
-            "Remote refresh applied over an unsynced local edit (it is now lost)."
+        if (dao.applyRemote(EDITED_USER_ID, name, email, fetchedAt) > 0)
+            "Remote refresh applied."
         else
-            "Remote refresh applied (whole-row overwrite)."
+            "Remote refresh skipped: row 1 has an unsynced local edit."
     }
 
     // Stops running work and clears everything

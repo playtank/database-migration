@@ -4,7 +4,6 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
-import androidx.room.Upsert
 
 // Baseline: no sync guards yet. PLAN(...) marks where fixes go.
 @Dao
@@ -33,7 +32,11 @@ interface UserDaoV2 {
     @Query("UPDATE users SET syncState = 'SYNCED', lastSyncedAt = :ts WHERE id = :id")
     suspend fun markSynced(id: Int, ts: Long): Int
 
-    // PLAN(conflict): overwrites the whole row, including unsynced edits and stale fetches.
-    @Upsert
-    suspend fun upsertFromRemote(user: UserEntityV2)
+    // Only SYNCED rows take the server's copy; a locally edited (PENDING) row is left alone.
+    // PLAN(conflict): stale fetches on SYNCED rows are still accepted.
+    @Query(
+        "UPDATE users SET name = :name, email = :email, lastSyncedAt = :fetchedAt " +
+            "WHERE id = :id AND syncState = 'SYNCED'"
+    )
+    suspend fun applyRemote(id: Int, name: String, email: String, fetchedAt: Long): Int
 }
