@@ -21,7 +21,7 @@ data class UserEntityV2(
     // PENDING (unsynced local change) or SYNCED
     @ColumnInfo(name = "syncState", defaultValue = "'PENDING'")
     val syncState: String = SyncState.PENDING,
-    // Bumped on every local edit; an upload ACK only marks SYNCED if it still matches
+    // Bumped on every local edit
     @ColumnInfo(name = "localVersion", defaultValue = "0")
     val localVersion: Int = 0,
     @ColumnInfo(name = "lastSyncedAt", defaultValue = "0")

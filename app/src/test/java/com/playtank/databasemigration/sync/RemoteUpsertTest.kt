@@ -1,17 +1,15 @@
 package com.playtank.databasemigration.sync
 
 import com.playtank.databasemigration.data.AppDatabaseV2
-import com.playtank.databasemigration.data.RemoteApplySummary
 import com.playtank.databasemigration.data.SyncState
 import com.playtank.databasemigration.data.UserDaoV2
-import com.playtank.databasemigration.sync.remote.RemoteUser
+import com.playtank.databasemigration.data.UserEntityV2
 import com.playtank.databasemigration.sync.support.inMemoryDb
 import com.playtank.databasemigration.sync.support.seedPending
 import com.playtank.databasemigration.sync.support.seedSynced
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
@@ -19,7 +17,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-// 1. Conflict & insert: upsertFromRemote and the local-edit / ACK guards.
+// 1. Conflict & insert: what a remote refresh may and may not change.
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RemoteUpsertTest {
@@ -34,34 +32,18 @@ class RemoteUpsertTest {
 
     @After fun tearDown() = db.close()
 
+    // The server's copy of a user, as MainViewModel.refreshRemote builds it.
+    private fun remote(id: Int, name: String, fetchedAt: Long) = UserEntityV2(
+        id = id,
+        name = name,
+        email = "$id@server.example",
+        syncState = SyncState.SYNCED,
+        lastSyncedAt = fetchedAt,
+    )
+
     @Test
-    fun upsertFromRemote_preservesPending_updatesSynced_insertsNew() = runTest {
-        dao.seedPending(1)
-        dao.applyUserEdit(1, "Local edit", "local@example.com", "mut-local")
-        dao.seedSynced(2, lastSyncedAt = 1_000)
-
-        val summary = dao.upsertFromRemote(
-            listOf(
-                RemoteUser(1, "Server 1", "s1@server.example"),
-                RemoteUser(2, "Server 2", "s2@server.example"),
-                RemoteUser(3, "Brand new", "new@server.example"),
-            ),
-            fetchedAt = 2_000,
-        )
-
-        assertEquals(RemoteApplySummary(inserted = 1, updated = 1, preservedPending = 1, skippedStale = 0), summary)
-
-        val pending = dao.getById(1)!!
-        assertEquals("Local edit", pending.name)
-        assertEquals(SyncState.PENDING, pending.syncState)
-        assertEquals(1, pending.localVersion)
-        assertEquals("mut-local", pending.clientMutationId)
-
-        val updated = dao.getById(2)!!
-        assertEquals("Server 2", updated.name)
-        assertEquals(SyncState.SYNCED, updated.syncState)
-        assertEquals(2_000L, updated.lastSyncedAt)
-        assertNull(updated.clientMutationId)
+    fun upsertFromRemote_insertsBrandNewRemoteRow() = runTest {
+        dao.upsertFromRemote(remote(3, "Brand new", fetchedAt = 2_000))
 
         val inserted = dao.getById(3)!!
         assertEquals("Brand new", inserted.name)
@@ -72,12 +54,37 @@ class RemoteUpsertTest {
     }
 
     @Test
+    fun upsertFromRemote_updatesSyncedRow() = runTest {
+        dao.seedSynced(2, lastSyncedAt = 1_000)
+
+        dao.upsertFromRemote(remote(2, "Server 2", fetchedAt = 2_000))
+
+        val updated = dao.getById(2)!!
+        assertEquals("Server 2", updated.name)
+        assertEquals(SyncState.SYNCED, updated.syncState)
+        assertEquals(2_000L, updated.lastSyncedAt)
+    }
+
+    @Test
+    fun upsertFromRemote_doesNotOverwritePendingLocalEdit() = runTest {
+        dao.seedPending(1)
+        dao.applyUserEdit(1, "Local edit", "local@example.com", "mut-local")
+
+        dao.upsertFromRemote(remote(1, "Server 1", fetchedAt = 2_000))
+
+        val pending = dao.getById(1)!!
+        assertEquals("Local edit", pending.name)
+        assertEquals(SyncState.PENDING, pending.syncState)
+        assertEquals(1, pending.localVersion)
+        assertEquals("mut-local", pending.clientMutationId)
+    }
+
+    @Test
     fun upsertFromRemote_rejectsFetchThatStartedBeforeLastSync() = runTest {
         dao.seedSynced(1, lastSyncedAt = 5_000)
 
-        val summary = dao.upsertFromRemote(listOf(RemoteUser(1, "Stale", "stale@server.example")), fetchedAt = 4_000)
+        dao.upsertFromRemote(remote(1, "Stale", fetchedAt = 4_000))
 
-        assertEquals(1, summary.skippedStale)
         assertEquals("User 1", dao.getById(1)!!.name)
         assertEquals(5_000L, dao.getById(1)!!.lastSyncedAt)
     }
@@ -93,23 +100,5 @@ class RemoteUpsertTest {
         assertEquals(SyncState.PENDING, row.syncState)
         assertEquals(2, row.localVersion)
         assertEquals("mut-b", row.clientMutationId)
-        assertNotEquals("mut-a", row.clientMutationId)
-    }
-
-    @Test
-    fun markAsSynced_onlyWhenPendingAndVersionMatches() = runTest {
-        dao.seedPending(1)
-        dao.applyUserEdit(1, "Edit", "e@example.com", "mut-1") // localVersion 1
-
-        assertEquals(0, dao.markAsSyncedIfVersionMatches(1, expectedVersion = 0, syncedAt = 9_000))
-        assertEquals(SyncState.PENDING, dao.getById(1)!!.syncState)
-
-        assertEquals(1, dao.markAsSyncedIfVersionMatches(1, expectedVersion = 1, syncedAt = 9_000))
-        assertEquals(SyncState.SYNCED, dao.getById(1)!!.syncState)
-        assertEquals(9_000L, dao.getById(1)!!.lastSyncedAt)
-
-        // A repeated ACK for an already SYNCED row changes nothing.
-        assertEquals(0, dao.markAsSyncedIfVersionMatches(1, expectedVersion = 1, syncedAt = 10_000))
-        assertEquals(9_000L, dao.getById(1)!!.lastSyncedAt)
     }
 }

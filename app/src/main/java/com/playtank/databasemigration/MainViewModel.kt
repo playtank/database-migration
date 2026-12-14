@@ -9,6 +9,7 @@ import androidx.work.WorkManager
 import androidx.work.await
 import com.playtank.databasemigration.data.AppDatabaseV1
 import com.playtank.databasemigration.data.AppDatabaseV2
+import com.playtank.databasemigration.data.SyncState
 import com.playtank.databasemigration.data.UserDaoV2
 import com.playtank.databasemigration.data.UserEntityV1
 import com.playtank.databasemigration.data.UserEntityV2
@@ -127,7 +128,7 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // Local edit of row 1: new clientMutationId, localVersion + 1, PENDING.
-    // Works during an upload; the stale ACK then can't mark this edit SYNCED.
+    // Works during an upload too.
     fun editUser() = withDao { dao ->
         val s = _uiState.value
         val mutationId = UUID.randomUUID().toString()
@@ -136,7 +137,7 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
         "Row $EDITED_USER_ID edited locally: PENDING, localVersion ${row?.localVersion}, mutation ${mutationId.take(8)}."
     }
 
-    // Pulls the server list; inserts new users, updates SYNCED rows, keeps PENDING rows.
+    // Pulls the server list and writes each user through dao.upsertFromRemote.
     fun refreshRemote() = withDao { dao ->
         val fetchedAt = System.currentTimeMillis() // when the fetch started
         val remoteUsers = try {
@@ -144,13 +145,18 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: IOException) {
             return@withDao "Refresh Remote failed: ${e.message}."
         }
-        val s = dao.upsertFromRemote(remoteUsers, fetchedAt)
-        buildString {
-            append("Refresh Remote: ${s.inserted} inserted, ${s.updated} updated, ")
-            append("${s.preservedPending} PENDING preserved")
-            if (s.skippedStale > 0) append(", ${s.skippedStale} stale skipped")
-            append(".")
+        remoteUsers.forEach { remote ->
+            dao.upsertFromRemote(
+                UserEntityV2(
+                    id = remote.id,
+                    name = remote.name,
+                    email = remote.email,
+                    syncState = SyncState.SYNCED,
+                    lastSyncedAt = fetchedAt,
+                )
+            )
         }
+        "Refresh Remote: applied ${remoteUsers.size} server row(s)."
     }
 
     fun triggerBatchSync() {
