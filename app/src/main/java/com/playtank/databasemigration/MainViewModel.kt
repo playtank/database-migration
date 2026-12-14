@@ -4,23 +4,30 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.await
 import com.playtank.databasemigration.data.AppDatabaseV1
 import com.playtank.databasemigration.data.AppDatabaseV2
 import com.playtank.databasemigration.data.UserDaoV2
 import com.playtank.databasemigration.data.UserEntityV1
 import com.playtank.databasemigration.data.UserEntityV2
-import com.playtank.databasemigration.migration.MIGRATION_1_2
-import com.playtank.databasemigration.migration.MIGRATION_2_3
+import com.playtank.databasemigration.sync.remote.ChaosMode
+import com.playtank.databasemigration.sync.work.SyncScheduler
+import com.playtank.databasemigration.sync.work.SyncUploadWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancelChildren
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.util.UUID
 
 sealed interface DemoResult {
     data object Idle : DemoResult
@@ -28,47 +35,68 @@ sealed interface DemoResult {
     data class Success(val users: List<UserEntityV2>) : DemoResult
 }
 
+// Live WorkInfo of the batch_sync_upload chain.
+data class SyncWorkStatus(val state: WorkInfo.State, val runAttemptCount: Int, val detail: String?)
+
 data class MigrationUiState(
-    val nameInput: String     = "Alice",
-    val emailInput: String    = "alice@example.com",
-    val seeded: Boolean       = false,
-    val result: DemoResult    = DemoResult.Idle,
-    val isLoading: Boolean    = false,
-    val failMidBatch: Boolean = false,
-    val status: String        = "",
-    // Fetch time used by the stale refresh
-    val fetchStartedAt: Long  = 0L
+    val nameInput: String       = "Alice",
+    val emailInput: String      = "alice@example.com",
+    val seeded: Boolean         = false,
+    val result: DemoResult      = DemoResult.Idle,
+    val isLoading: Boolean      = false,
+    val chaosMode: ChaosMode    = ChaosMode.NORMAL,
+    val status: String          = "",
+    val work: SyncWorkStatus?   = null,
+    // Latest worker attempt summary
+    val lastAttempt: String     = "",
 )
 
-private const val DB_NAME = "app_database"
 private const val EDITED_USER_ID = 1
 private val EXTRA_SEED_NAMES = listOf("Bob", "Carol") // ids 2 and 3
 
-// Leaves time to tap Edit mid-sync
-private const val SIMULATED_PUSH_MS = 800L
-
 class MigrationViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val _uiState = MutableStateFlow(MigrationUiState())
+    private val container = (app as DatabaseMigrationApp).syncContainer
+    private val api = container.remoteApi
+    private val workManager = WorkManager.getInstance(app)
+
+    private val _uiState = MutableStateFlow(MigrationUiState(chaosMode = api.mode))
     val uiState: StateFlow<MigrationUiState> = _uiState.asStateFlow()
 
-    // Opened by the migration, then reused
-    @Volatile private var db: AppDatabaseV2? = null
+    // Streams rows from Room, including writes made by SyncUploadWorker
+    private var usersJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            workManager.getWorkInfosForUniqueWorkFlow(SyncScheduler.UNIQUE_WORK_NAME).collect { infos ->
+                _uiState.update { it.copy(work = infos.toStatus()) }
+            }
+        }
+        viewModelScope.launch {
+            container.lastReport.collect { report -> _uiState.update { it.copy(lastAttempt = report) } }
+        }
+    }
 
     fun onNameChange(value: String) = _uiState.update { it.copy(nameInput = value) }
     fun onEmailChange(value: String) = _uiState.update { it.copy(emailInput = value) }
-    fun onFailMidBatchChange(value: Boolean) = _uiState.update { it.copy(failMidBatch = value) }
 
-    // Recreates the v1 database with three rows
+    fun onChaosModeChange(mode: ChaosMode) {
+        api.mode = mode
+        _uiState.update { it.copy(chaosMode = mode) }
+    }
+
+    // Recreates the v1 database with three rows and resets the fake server
     fun seedV1Database() {
         val ctx  = getApplication<Application>()
         val name = _uiState.value.nameInput.ifBlank { "Alice" }
         _uiState.update { it.copy(isLoading = true) }
         viewModelScope.launch(Dispatchers.IO) {
             val ok = runCatching {
+                stopSyncWork()
                 closeDb()
-                ctx.deleteDatabase(DB_NAME)
-                val v1 = Room.databaseBuilder(ctx, AppDatabaseV1::class.java, DB_NAME).build()
+                ctx.deleteDatabase(AppDatabaseV2.NAME)
+                resetServer()
+                val v1 = Room.databaseBuilder(ctx, AppDatabaseV1::class.java, AppDatabaseV2.NAME).build()
                 v1.userDao().insert(UserEntityV1(id = EDITED_USER_ID, name = name))
                 EXTRA_SEED_NAMES.forEachIndexed { i, n -> v1.userDao().insert(UserEntityV1(id = i + 2, name = n)) }
                 v1.close()
@@ -79,115 +107,110 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // Opens the v1 file as v3 (runs MIGRATION_1_2, then MIGRATION_2_3)
+    // Opens the v1 file as v4 (runs MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
     fun triggerMigration() {
         _uiState.update { it.copy(isLoading = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            val fetchStartedAt = System.currentTimeMillis()
-            val outcome = runCatching { openDb().userDao().getAll() }
+            val outcome = runCatching { container.database().userDao().getAll() }
+            outcome.onFailure { container.closeDatabase() }
             _uiState.update { state ->
                 state.copy(
                     isLoading = false,
-                    fetchStartedAt = fetchStartedAt,
                     result = outcome.fold(
                         onSuccess = { DemoResult.Success(it) },
                         onFailure = { DemoResult.Crash(it) }
                     )
                 )
             }
+            if (outcome.isSuccess) observeUsers()
         }
     }
 
-    // Local edit of row 1
+    // Local edit of row 1: new clientMutationId, localVersion + 1, PENDING.
+    // Works during an upload; the stale ACK then can't mark this edit SYNCED.
     fun editUser() = withDao { dao ->
         val s = _uiState.value
-        dao.applyUserEdit(EDITED_USER_ID, s.nameInput.ifBlank { "Alice" }, s.emailInput)
-        "Row $EDITED_USER_ID edited locally (PENDING)."
+        val mutationId = UUID.randomUUID().toString()
+        dao.applyUserEdit(EDITED_USER_ID, s.nameInput.ifBlank { "Alice" }, s.emailInput, mutationId)
+        val row = dao.getById(EDITED_USER_ID)
+        "Row $EDITED_USER_ID edited locally: PENDING, localVersion ${row?.localVersion}, mutation ${mutationId.take(8)}."
     }
 
-    // Pushes each PENDING row, then marks it SYNCED.
-    // PLAN(batch): one failure stops the loop; the failed row isn't recorded.
-    // PLAN(retry): no idempotency key, so an interrupted row can be applied twice.
-    // PLAN(concurrency): two Sync taps push the same rows twice.
-    fun syncPending() = withDao { dao ->
-        val failMidBatch = _uiState.value.failMidBatch
-        _uiState.update { it.copy(failMidBatch = false) } // one sync only
-
-        val batch = dao.getPending()
-        if (batch.isEmpty()) return@withDao "Nothing to sync."
-        var synced = 0
-        try {
-            for ((index, user) in batch.withIndex()) {
-                publish(dao, "Syncing row ${user.id} (${index + 1} of ${batch.size})…")
-                fakeRemotePush(user, fail = failMidBatch && index == 1)
-                dao.markSynced(user.id, System.currentTimeMillis())
-                synced++
-            }
-            "Sync finished: $synced of ${batch.size} synced."
+    // Pulls the server list; inserts new users, updates SYNCED rows, keeps PENDING rows.
+    fun refreshRemote() = withDao { dao ->
+        val fetchedAt = System.currentTimeMillis() // when the fetch started
+        val remoteUsers = try {
+            api.fetchUsers()
         } catch (e: IOException) {
-            "Sync stopped: $synced of ${batch.size} synced, then \"${e.message}\". Remaining rows untouched."
+            return@withDao "Refresh Remote failed: ${e.message}."
+        }
+        val s = dao.upsertFromRemote(remoteUsers, fetchedAt)
+        buildString {
+            append("Refresh Remote: ${s.inserted} inserted, ${s.updated} updated, ")
+            append("${s.preservedPending} PENDING preserved")
+            if (s.skippedStale > 0) append(", ${s.skippedStale} stale skipped")
+            append(".")
         }
     }
 
-    // Refresh from a fetch that started before any sync
-    fun applyStaleRemote() = deliverRemote(
-        fetchedAt = _uiState.value.fetchStartedAt,
-        name = "Stale Remote Name",
-        email = "stale@remote.example"
-    )
-
-    // Refresh from a fetch that started now
-    fun applyFreshRemote() = deliverRemote(
-        fetchedAt = System.currentTimeMillis(),
-        name = "Fresh Remote Name",
-        email = "fresh@remote.example"
-    )
-
-    // Updates row 1 only if it has no unsynced local edit; fetchedAt isn't checked yet
-    private fun deliverRemote(fetchedAt: Long, name: String, email: String) = withDao { dao ->
-        if (dao.applyRemote(EDITED_USER_ID, name, email, fetchedAt) > 0)
-            "Remote refresh applied."
-        else
-            "Remote refresh skipped: row 1 has an unsynced local edit."
+    fun triggerBatchSync() {
+        if (_uiState.value.result !is DemoResult.Success) return
+        SyncScheduler.enqueueBatchUpload(getApplication())
+        _uiState.update { it.copy(status = "Batch sync enqueued (unique work \"${SyncScheduler.UNIQUE_WORK_NAME}\").") }
     }
 
-    // Stops running work and clears everything
+    fun addRemoteUser() {
+        val user = api.addNewRemoteUser()
+        _uiState.update {
+            it.copy(status = "Server now has user ${user.id} (\"${user.name}\"). Tap Refresh Remote to pull it.")
+        }
+    }
+
+    // Cancels sync work, closes the DB, resets the server, and clears the screen
     fun reset() {
-        viewModelScope.coroutineContext.cancelChildren()
-        closeDb()
-        _uiState.update { MigrationUiState() }
+        viewModelScope.launch(Dispatchers.IO) {
+            stopSyncWork()
+            closeDb()
+            resetServer()
+            _uiState.update { MigrationUiState(chaosMode = api.mode, work = it.work) }
+        }
     }
 
-    override fun onCleared() = closeDb()
-
-    // Fake network call
-    private suspend fun fakeRemotePush(user: UserEntityV2, fail: Boolean) {
-        delay(SIMULATED_PUSH_MS)
-        if (fail) throw IOException("Simulated network failure on row ${user.id}")
+    // Cancels the upload chain and waits until no worker is running, so the DB can close.
+    // Rows the worker already marked SYNCED stay SYNCED; the rest stay PENDING.
+    private suspend fun stopSyncWork() {
+        SyncScheduler.cancel(getApplication()).await()
+        withTimeoutOrNull(5_000) {
+            workManager.getWorkInfosForUniqueWorkFlow(SyncScheduler.UNIQUE_WORK_NAME)
+                .first { infos -> infos.none { it.state == WorkInfo.State.RUNNING } }
+        }
+        workManager.pruneWork().await()
     }
 
-    private fun openDb(): AppDatabaseV2 {
-        db?.let { return it }
-        return Room.databaseBuilder(getApplication<Application>(), AppDatabaseV2::class.java, DB_NAME)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
-            .build()
-            .also { db = it }
+    private fun resetServer() {
+        api.reset()
+        container.report("")
+    }
+
+    private fun observeUsers() {
+        usersJob?.cancel()
+        usersJob = viewModelScope.launch {
+            container.database().userDao().observeAll()
+                .catch { /* DB closed by Reset */ }
+                .collect { users -> _uiState.update { it.copy(result = DemoResult.Success(users)) } }
+        }
     }
 
     private fun closeDb() {
-        db?.close()
-        db = null
+        usersJob?.cancel()
+        usersJob = null
+        container.closeDatabase()
     }
 
-    // Shows progress mid-action
-    private suspend fun publish(dao: UserDaoV2, message: String) {
-        val users = dao.getAll()
-        _uiState.update { it.copy(status = message, result = DemoResult.Success(users)) }
-    }
-
-    // Runs a DB action, then shows its result
+    // Runs a DB action and shows its message; the row list updates through observeUsers()
     private fun withDao(action: suspend (UserDaoV2) -> String) {
-        val dao = db?.userDao() ?: return
+        if (_uiState.value.result !is DemoResult.Success) return
+        val dao = container.database().userDao()
         viewModelScope.launch(Dispatchers.IO) {
             val message = try {
                 action(dao)
@@ -196,16 +219,25 @@ class MigrationViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 "Error: ${e.message}"
             }
-            val users = try {
-                dao.getAll()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                null
-            }
-            _uiState.update {
-                it.copy(status = message, result = if (users != null) DemoResult.Success(users) else it.result)
-            }
+            _uiState.update { it.copy(status = message) }
         }
     }
+}
+
+// The unfinished request if there is one (e.g. RUNNING, or ENQUEUED for backoff),
+// otherwise the latest finished one.
+private fun List<WorkInfo>.toStatus(): SyncWorkStatus? {
+    val info = firstOrNull { !it.state.isFinished } ?: lastOrNull() ?: return null
+    val detail = when {
+        info.state == WorkInfo.State.RUNNING -> info.progress.getString(SyncUploadWorker.KEY_MESSAGE)
+        info.state == WorkInfo.State.ENQUEUED && info.runAttemptCount > 0 -> {
+            val seconds = (info.nextScheduleTimeMillis - System.currentTimeMillis()) / 1_000
+            if (info.nextScheduleTimeMillis != Long.MAX_VALUE && seconds > 0)
+                "Waiting for exponential backoff: next attempt in ~${seconds}s"
+            else "Waiting for exponential backoff"
+        }
+        info.state.isFinished -> info.outputData.getString(SyncUploadWorker.KEY_MESSAGE)
+        else -> null
+    }
+    return SyncWorkStatus(info.state, info.runAttemptCount, detail)
 }

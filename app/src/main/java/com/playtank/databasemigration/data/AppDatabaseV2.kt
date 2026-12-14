@@ -3,8 +3,12 @@ package com.playtank.databasemigration.data
 import androidx.room.Database
 import androidx.room.RoomDatabase
 
-// v3: users(id, name, email, syncState, editVersion, lastSyncedAt)
-@Database(entities = [UserEntityV2::class], version = 3, exportSchema = true)
+// v4: users(id, name, email, syncState, localVersion, lastSyncedAt, clientMutationId)
+@Database(entities = [UserEntityV2::class], version = 4, exportSchema = true)
 abstract class AppDatabaseV2 : RoomDatabase() {
     abstract fun userDao(): UserDaoV2
+
+    companion object {
+        const val NAME = "app_database"
+    }
 }
