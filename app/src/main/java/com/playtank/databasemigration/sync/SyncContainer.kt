@@ -16,8 +16,7 @@ class SyncContainer(context: Context) {
 
     private val appContext = context.applicationContext
 
-    // Slow enough to tap "Edit row 1" while an upload is in flight.
-    val remoteApi = FakeUserRemoteApi(latencyMs = 1_500)
+    val remoteApi = FakeUserRemoteApi()
 
     private val _lastReport = MutableStateFlow("")
     // Latest worker attempt summary, e.g. "Attempt 1: 1 ACKed, 2 failed (HTTP 503) → retrying".

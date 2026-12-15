@@ -7,8 +7,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,8 +22,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -43,12 +39,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.work.WorkInfo
 import com.playtank.databasemigration.data.SyncState
 import com.playtank.databasemigration.data.UserEntityV2
-import com.playtank.databasemigration.sync.remote.ChaosMode
-import com.playtank.databasemigration.sync.work.SyncScheduler
-import com.playtank.databasemigration.sync.work.SyncUploadWorker
 import com.playtank.databasemigration.ui.theme.DatabaseMigrationTheme
 import java.time.Instant
 import java.time.ZoneId
@@ -89,7 +81,7 @@ fun MigrationDemoScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "v1 → v4 · WorkManager batch sync",
+            text = "v1 → v4 · local edit & remote refresh",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.secondary
         )
@@ -160,30 +152,21 @@ fun MigrationDemoScreen(
             is DemoResult.Success -> {
                 SuccessCard(result.users)
                 Spacer(Modifier.height(16.dp))
-                SyncChaosControls(state, vm)
+                RemoteRefreshControls(state, vm)
             }
         }
     }
 }
 
-private val ChaosMode.label: String
-    get() = when (this) {
-        ChaosMode.NORMAL -> "Normal"
-        ChaosMode.PARTIAL_BATCH_FAILURE -> "Partial Batch Fail (1st ACK, rest fail)"
-        ChaosMode.NETWORK_CHAOS -> "Network Drop / 503 (Retry)"
-        ChaosMode.PERMANENT_4XX -> "Permanent 400 (Fail)"
-    }
-
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
-private fun SyncChaosControls(state: MigrationUiState, vm: MigrationViewModel) {
+private fun RemoteRefreshControls(state: MigrationUiState, vm: MigrationViewModel) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
-                text = "Sync & Chaos Controls",
+                text = "Local Edit & Remote Refresh",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -203,36 +186,16 @@ private fun SyncChaosControls(state: MigrationUiState, vm: MigrationViewModel) {
                 )
                 Button(onClick = vm::editUser) { Text("Edit row 1") }
             }
-            Spacer(Modifier.height(12.dp))
-
-            // Chaos mode
-            Text("Network chaos mode", style = MaterialTheme.typography.labelLarge)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ChaosMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = state.chaosMode == mode,
-                        onClick = { vm.onChaosModeChange(mode) },
-                        label = { Text(mode.label) }
-                    )
-                }
-            }
             Spacer(Modifier.height(8.dp))
 
-            // Server and sync actions
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = vm::refreshRemote, modifier = Modifier.weight(1f)) {
+                Button(onClick = vm::refreshRemote, modifier = Modifier.weight(1f)) {
                     Text("Refresh Remote")
                 }
-                Button(onClick = vm::triggerBatchSync, modifier = Modifier.weight(1f)) {
-                    Text("Trigger Batch Sync")
+                OutlinedButton(onClick = vm::addRemoteUser, modifier = Modifier.weight(1f)) {
+                    Text("Add Remote User")
                 }
             }
-            OutlinedButton(onClick = vm::addRemoteUser, modifier = Modifier.fillMaxWidth()) {
-                Text("Add New Remote User on Server")
-            }
-            Spacer(Modifier.height(8.dp))
-
-            WorkStatusPanel(state)
 
             if (state.status.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
@@ -240,43 +203,9 @@ private fun SyncChaosControls(state: MigrationUiState, vm: MigrationViewModel) {
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                "Policy: PENDING edits are never overwritten by a refresh; rows become SYNCED only " +
-                    "after a server ACK for the same localVersion. Retries: up to " +
-                    "${SyncUploadWorker.MAX_RETRIES}, backoff ${SyncScheduler.BACKOFF_SECONDS}s doubling.",
+                "Batch upload (WorkManager) is covered by the unit tests, not this screen.",
                 style = MaterialTheme.typography.labelSmall
             )
-        }
-    }
-}
-
-@Composable
-private fun WorkStatusPanel(state: MigrationUiState) {
-    val work = state.work
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(color = Color(0xFF1E1E1E), shape = MaterialTheme.shapes.small)
-            .padding(12.dp)
-    ) {
-        Text(
-            text = if (work == null) "WorkInfo: no batch sync yet"
-                   else "WorkInfo: ${work.state} · runAttemptCount ${work.runAttemptCount}",
-            color = when (work?.state) {
-                WorkInfo.State.SUCCEEDED -> Color(0xFF81C784)
-                WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> Color(0xFFFF8A80)
-                WorkInfo.State.RUNNING -> Color(0xFF90CAF9)
-                else -> Color(0xFFFFE082)
-            },
-            fontFamily = FontFamily.Monospace,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold
-        )
-        val lines = listOfNotNull(
-            work?.detail?.takeIf { work.state != WorkInfo.State.SUCCEEDED || state.lastAttempt.isEmpty() },
-            state.lastAttempt.takeIf { it.isNotEmpty() }?.let { "Last: $it" }
-        ).distinct()
-        lines.forEach {
-            Text(it, color = Color(0xFFE0E0E0), fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp)
         }
     }
 }
