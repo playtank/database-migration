@@ -4,7 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
-import androidx.room.Transaction
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -49,23 +49,7 @@ interface UserDaoV2 {
 
     // ── Remote refresh ─────────────────────────────────────────────────────
 
-    // Returns -1 if the id already exists.
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertIfAbsent(user: UserEntityV2): Long
-
-    // Only a SYNCED row takes the server's copy, and only if this fetch isn't older than its last sync.
-    @Query(
-        "UPDATE users SET name = :name, email = :email, lastSyncedAt = :fetchedAt " +
-            "WHERE id = :id AND syncState = 'SYNCED' AND lastSyncedAt <= :fetchedAt"
-    )
-    suspend fun updateIfSynced(id: Int, name: String, email: String, fetchedAt: Long): Int
-
-    // New rows are inserted; existing rows go through updateIfSynced.
-    // user.lastSyncedAt is the time the fetch started.
-    @Transaction
-    suspend fun upsertFromRemote(user: UserEntityV2) {
-        if (insertIfAbsent(user) == -1L) {
-            updateIfSynced(user.id, user.name, user.email, user.lastSyncedAt)
-        }
-    }
+    // Writes the server's copy over the whole row (insert, or replace if the id exists).
+    @Upsert
+    suspend fun upsertFromRemote(user: UserEntityV2)
 }
