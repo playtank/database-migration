@@ -40,12 +40,12 @@ interface UserDaoV2 {
     @Query("UPDATE users SET clientMutationId = :clientMutationId WHERE id = :id AND clientMutationId IS NULL")
     suspend fun assignMutationIdIfMissing(id: Int, clientMutationId: String): Int
 
-    // Called after a server ACK. Marks the row SYNCED if it is still PENDING.
+    // Called after a server ACK. Returns 0 if the row was edited after it was sent.
     @Query(
         "UPDATE users SET syncState = 'SYNCED', lastSyncedAt = :syncedAt " +
-            "WHERE id = :id AND syncState = 'PENDING'"
+            "WHERE id = :id AND syncState = 'PENDING' AND localVersion = :expectedVersion"
     )
-    suspend fun markAsSynced(id: Int, syncedAt: Long): Int
+    suspend fun markAsSynced(id: Int, expectedVersion: Int, syncedAt: Long): Int
 
     // ── Remote refresh ─────────────────────────────────────────────────────
 

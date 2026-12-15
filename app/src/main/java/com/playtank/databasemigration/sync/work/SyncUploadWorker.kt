@@ -20,7 +20,8 @@ import java.util.UUID
 
 // Uploads every PENDING row in one batch request.
 //
-// - Rows become SYNCED after a server ACK.
+// - Rows become SYNCED after a server ACK, only if localVersion still matches the
+//   version that was sent; an edit made during the upload stays PENDING.
 // - Failed items stay PENDING. Transient failures (network, 5xx) retry with exponential
 //   backoff while runAttemptCount < MAX_RETRIES; permanent 4xx fails immediately.
 // - Every item carries its clientMutationId, so a resent item is applied only once.
@@ -62,7 +63,7 @@ class SyncUploadWorker(
             for (ack in response.acks) {
                 val sent = sentById[ack.id] ?: continue
                 if (ack.clientMutationId != sent.clientMutationId) continue
-                if (dao.markAsSynced(sent.id, now) == 1) synced++
+                if (dao.markAsSynced(sent.id, sent.localVersion, now) == 1) synced++
                 else superseded++
             }
         }
