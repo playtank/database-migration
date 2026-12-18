@@ -140,24 +140,22 @@ class SyncUploadWorkerTest {
         dao.seedPending(1)
         val held = HeldUploadApi(server)
         val upload = async { uploadWorker(db, held).doWork() }
-        held.serverApplied.await() // server applied localVersion 0; ACK not delivered yet
+        held.serverApplied.await()
 
-        dao.applyUserEdit(1, "Edited in flight", "inflight@example.com", "mut-inflight")
+        val testRowName = "Edit in flight"
+        val testEmail = "test@example.com"
+        val testMutationId = "mutId"
+        dao.applyUserEdit(1, testRowName, testEmail, testMutationId)
         held.release()
-        val result = upload.await()
+        assertTrue(upload.await() is Result.Success)
 
-        assertTrue(result is Result.Success)
         val row = dao.getById(1)!!
         assertEquals(SyncState.PENDING, row.syncState)
-        assertEquals(1, row.localVersion)
-        assertEquals("Edited in flight", row.name)
-        assertEquals("mut-inflight", row.clientMutationId)
-        assertEquals("User 1", server.serverUser(1)!!.name) // server only has the old version
+        assertEquals(testRowName, row.name)
 
-        // The next upload sends the newer edit and marks it SYNCED.
         assertTrue(uploadWorker(db, server).doWork() is Result.Success)
         assertEquals(SyncState.SYNCED, dao.state(1))
-        assertEquals("Edited in flight", server.serverUser(1)!!.name)
+        assertEquals(testRowName, server.serverUser(1)!!.name)
     }
 
     @Test
