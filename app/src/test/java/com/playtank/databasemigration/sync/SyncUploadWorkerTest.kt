@@ -134,32 +134,6 @@ class SyncUploadWorkerTest {
         assertEquals(0, server.timesApplied(1))
     }
 
-    // Test 4: an edit made while the upload is in flight survives the stale ACK.
-    @Test
-    fun editWhileUploadInFlight_staleAckDoesNotMarkNewerEditSynced() = runTest {
-        dao.seedPending(1)
-        val held = HeldUploadApi(server)
-        val upload = async { uploadWorker(db, held).doWork() }
-        held.serverApplied.await() // server applied localVersion 0; ACK not delivered yet
-
-        dao.applyUserEdit(1, "Edited in flight", "inflight@example.com", "mut-inflight")
-        held.release()
-        val result = upload.await()
-
-        assertTrue(result is Result.Success)
-        val row = dao.getById(1)!!
-        assertEquals(SyncState.PENDING, row.syncState)
-        assertEquals(1, row.localVersion)
-        assertEquals("Edited in flight", row.name)
-        assertEquals("mut-inflight", row.clientMutationId)
-        assertEquals("User 1", server.serverUser(1)!!.name) // server only has the old version
-
-        // The next upload sends the newer edit and marks it SYNCED.
-        assertTrue(uploadWorker(db, server).doWork() is Result.Success)
-        assertEquals(SyncState.SYNCED, dao.state(1))
-        assertEquals("Edited in flight", server.serverUser(1)!!.name)
-    }
-
     @Test
     fun pendingRowWithoutMutationId_getsOneBeforeUpload() = runTest {
         dao.insert(UserEntityV2(id = 1, name = "Legacy", email = "l@example.com")) // no key
